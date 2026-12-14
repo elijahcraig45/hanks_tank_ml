@@ -249,8 +249,11 @@ def simulate(ops: RidgeOps, season: int, variant: Variant, n_sims: int,
     sigma = float(cfg.sigma)
     noise = sigma
     Xs = ops.X[sim_rows]
-    if variant.draw and variant.deflate and variant.game_model == "ridge" and n:
-        var_mean = float(np.mean(np.einsum("ij,jk,ik->i", Xs, cov, Xs)))
+    # With nothing left to simulate (only a postseason to play) the season's own games
+    # stand in for the matchups, so a bowl or CFP game keeps the fitted sigma too.
+    Xd = Xs if n else ops.X[f["season"].to_numpy() == season]
+    if variant.draw and variant.deflate and variant.game_model == "ridge" and len(Xd):
+        var_mean = float(np.mean(np.einsum("ij,jk,ik->i", Xd, cov, Xd)))
         noise = math.sqrt(max(sigma ** 2 - var_mean, (0.7 * sigma) ** 2))
 
     rec = _record_probs(ops, season) if variant.game_model == "record" else None
@@ -280,7 +283,9 @@ def simulate(ops: RidgeOps, season: int, variant: Variant, n_sims: int,
     t_end = mr.time_index(season, int(weeks.max()) + 1) if len(weeks) else as_of_t
     c_e, G_e, cols_e, _, _ = ops.solve(max(t_end, as_of_t))
     Yc = _capped(Y, cfg)
-    B_end = c_e[None, :] + (Yc[:, cols_e] @ G_e.T if len(cols_e) else 0.0)
+    # np.zeros((S, 1)), not 0.0: with no game left to simulate B_end still needs a row
+    # per path (the CFB standings index it by path).
+    B_end = c_e[None, :] + (Yc[:, cols_e] @ G_e.T if len(cols_e) else np.zeros((S, 1)))
     if variant.update and variant.game_model == "ridge":
         B_play = B_end + offset
     else:

@@ -101,9 +101,12 @@ def run_mode(sport: str, games: pd.DataFrame, season: int, project: str, dataset
     week = req.get("week")
     as_of = int(week) if week is not None else None
     started = postseason_started(sport, games, season)
-    if started:
-        # The bracket model would re-simulate playoff games that have been played.
-        return {"season": season, "skipped": f"{sport} postseason under way ({started})",
+    if started and not (sport == "cfb" and season in run.cfbm.CFP_FIELDS):
+        # The bracket model would re-simulate playoff games that have been played. CFB
+        # goes on once the committee's real field is in cfb.CFP_FIELDS: the bracket then
+        # keeps every CFP game already played.
+        hint = f"; add the CFP field to cfb.CFP_FIELDS[{season}]" if sport == "cfb" else ""
+        return {"season": season, "skipped": f"{sport} postseason under way ({started}){hint}",
                 "written": 0, "dry_run": dry_run}
     t0 = time.time()
     if sport == "nfl":
@@ -112,6 +115,12 @@ def run_mode(sport: str, games: pd.DataFrame, season: int, project: str, dataset
     else:
         o = run.sim_cfb(games, season, as_of, n_sims=n_sims, variant=variant,
                         seed=int(req.get("seed", season * 100 + (as_of or 0))))
+        if started and not o.runtime.get("cfp_real_field"):
+            # Listed, but the title games did not read as final: the proxy bracket would
+            # re-simulate games already played, so write nothing.
+            return {"season": season, "written": 0, "dry_run": dry_run,
+                    "skipped": f"cfb postseason under way ({started}) but the real CFP "
+                               "field was not used: are all title games final?"}
     computed_at = pd.Timestamp.now(tz="UTC")
     team_df, bracket_df = run.tables(o, computed_at=computed_at)
     games_df = run.games_table(o, computed_at=computed_at)
