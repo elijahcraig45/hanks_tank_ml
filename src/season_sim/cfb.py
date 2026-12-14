@@ -173,9 +173,13 @@ def team_conferences(g: pd.DataFrame, season: int) -> dict[str, str]:
 
 
 def build_frame(games: pd.DataFrame, season: int, as_of_week: int | None = None) -> pd.DataFrame:
-    """Two prior seasons (every played game) plus this season's regular season, title
-    games excluded (they are simulated from the standings). FCS-vs-FCS games still to be
-    played are dropped: they cannot move an FBS standing."""
+    """Two prior seasons (every played game) plus this season's regular season. FCS-vs-FCS
+    games still to be played are dropped: they cannot move an FBS standing.
+
+    This season's title games are simulated from the standings, so they are not schedule
+    rows. Once played, they and every played bowl and playoff game join the frame as
+    `rating_only` rows: their margins feed the ratings like any other result, but
+    CfbSeason leaves them out of the regular-season standings."""
     g = normalise_games(games)
     conf_by_season = {y: team_conferences(g, y) for y in range(season - 2, season + 1)}
 
@@ -200,8 +204,14 @@ def build_frame(games: pd.DataFrame, season: int, as_of_week: int | None = None)
     touches_fbs = [fbs(h, season) or fbs(a, season) for h, a in zip(cur["home_team"], cur["away_team"])]
     cur = cur[cur["margin"].notna() | np.array(touches_fbs)]
     cur["sim"] = cur["margin"].isna()
-    fr = pd.concat([hist.assign(sim=False), cur], ignore_index=True)
+    extra = g[(g["season"] == season) & ((g["is_postseason"] == 1) | g["is_ccg"])
+              & g["margin"].notna()]
+    if as_of_week is not None:
+        extra = extra[extra["week"] <= as_of_week]
+    fr = pd.concat([hist.assign(sim=False, rating_only=False), cur.assign(rating_only=False),
+                    extra.assign(sim=False, rating_only=True)], ignore_index=True)
     out = eng.ridge_frame_from(fr, covariates=("fbs_diff",))
+    out["rating_only"] = fr["rating_only"].to_numpy(bool)
     out["is_conf"] = fr["is_conf"].to_numpy(bool)
     out["hc"] = fr["hc"].to_numpy()
     out["home_abbr"] = fr["home_abbr"].to_numpy()
@@ -215,6 +225,8 @@ class CfbSeason:
     def __init__(self, frame: pd.DataFrame, season: int, games: pd.DataFrame | None = None):
         self.season = season
         cur = frame["season"].to_numpy() == season
+        if "rating_only" in frame.columns:  # title, bowl and CFP games: ratings, not standings
+            cur &= ~frame["rating_only"].to_numpy(bool)
         self.rows = np.flatnonzero(cur)
         f = frame.iloc[self.rows]
         sides = pd.concat([f[["home_team", "hc"]].set_axis(["t", "c"], axis=1)])

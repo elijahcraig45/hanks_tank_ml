@@ -70,6 +70,19 @@ def _current_record(M_known: np.ndarray, known: np.ndarray, H, A, conf_mask=None
     return wins, losses, ties
 
 
+def add_played_games(current: pd.DataFrame, played: pd.DataFrame) -> pd.DataFrame:
+    """Add played title, bowl and playoff games (home_team, away_team, margin) to the
+    record. Conference records stay regular season, as conferences count them."""
+    out = current.copy()
+    for h, a, m in zip(played["home_team"], played["away_team"], played["margin"]):
+        win, lose = (h, a) if m > 0 else (a, h)
+        if win in out.index:
+            out.loc[win, "wins"] += 1
+        if lose in out.index:
+            out.loc[lose, "losses"] += 1
+    return out
+
+
 def _remaining_games(frame: pd.DataFrame, rows: np.ndarray, home_key, away_key,
                      home_name, away_name) -> pd.DataFrame:
     """Schedule rows for `rows` (frame positions), in date/week order is left to the
@@ -304,6 +317,8 @@ def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
     cwn, cln, _ = _current_record(mk, known, cs.Hinc, cs.Ainc, conf_mask=confm)
     current = pd.DataFrame({"wins": w, "losses": l, "ties": t, "conf_wins": cwn,
                             "conf_losses": cln}, index=cs.fbs)
+    played_post = frame[(frame["season"].to_numpy() == season) & frame["rating_only"].to_numpy(bool)]
+    current = add_played_games(current, played_post)
     rem = (~known).astype(float) @ (cs.Hinc + cs.Ainc)
     b_all = res.b0
     opp_h = b_all[ops.team_index(frame.iloc[cs.rows]["away_team"])]
@@ -315,7 +330,8 @@ def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
         for d, members in divs.items():
             for i in members:
                 div_of[cs.fbs[i]] = d
-    as_of = as_of_week if as_of_week is not None else _nfl_as_of(frame, season)
+    # The week count is the regular season's: bowls sit in week 17+ of the feed.
+    as_of = as_of_week if as_of_week is not None else _nfl_as_of(frame[~frame["rating_only"]], season)
     if cfp_field is not None and as_of_week is None:
         as_of += 1 + cfbm.cfp_rounds_complete(len(cfp_played))
     # Remaining games that touch an FBS team (unplayed FCS-vs-FCS games are not in the
