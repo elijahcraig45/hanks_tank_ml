@@ -266,6 +266,60 @@ def test_cfb_postseason_guard_lets_a_listed_season_through():
     assert out["written"] == 0 and "real CFP field was not used" in out["skipped"]
 
 
+def _cfb_league(ccg_margin=10, bowl_margin=-7):
+    """Six SEC teams, a round robin in 2025 and 2026, then a 2026 title game (week 14)
+    and a bowl (week 17), in the columns the ESPN feed gives."""
+    teams = ["ALA", "UGA", "LSU", "TENN", "TEX", "UK"]
+    rng = np.random.default_rng(3)
+    rows = []
+
+    def game(season, week, date, h, a, margin, conf_game, post=0, neutral=0):
+        rows.append({"season": season, "week": week, "game_date": pd.Timestamp(date),
+                     "is_postseason": post, "neutral_site": neutral,
+                     "conference_game": conf_game, "result": margin,
+                     "home_conference_id": "8", "away_conference_id": "8",
+                     "home_team": h, "away_team": a,
+                     "home_team_name": f"{h} Team", "away_team_name": f"{a} Team"})
+
+    for season in (2025, 2026):
+        for k, (i, j) in enumerate((i, j) for i in range(6) for j in range(i + 1, 6)):
+            game(season, 1 + k % 5, f"{season}-09-{1 + k}", teams[i], teams[j],
+                 int(rng.integers(-20, 21)) or 1, 1)
+    game(2026, 14, "2026-12-05 20:00", "UGA", "TEX", ccg_margin, 0, neutral=1)
+    game(2026, 17, "2026-12-30 20:00", "ALA", "LSU", bowl_margin, 0, post=1, neutral=1)
+    return pd.DataFrame(rows)
+
+
+def test_played_title_and_bowl_games_feed_ratings_not_standings():
+    games = _cfb_league()
+    frame = cfbm.build_frame(games, 2026)
+    extra = frame[(frame["season"] == 2026) & frame["rating_only"]]
+    assert len(extra) == 2 and extra["margin"].notna().all() and not extra["sim"].any()
+    cs = cfbm.CfbSeason(frame, 2026, games)
+    assert len(cs.rows) == 15                          # the round robin only
+    assert not cfbm.build_frame(games, 2026, as_of_week=5)["rating_only"].any()
+
+    def rating(g, team):
+        f = cfbm.build_frame(g, 2026)
+        ops = eng.RidgeOps(f, eng.mr.CFB_RIDGE)
+        c = ops.solve(eng.mr.time_index(2026, 18), include_sim=False)[0]
+        return c[ops.team_index(np.array([team]))[0]]
+
+    # A bigger title-game win moves the winner's rating: the margin is data.
+    assert rating(_cfb_league(ccg_margin=35), "UGA Team") > rating(games, "UGA Team") + 0.5
+
+
+def test_record_adds_played_title_and_bowl_games():
+    current = pd.DataFrame({"wins": [11, 10], "losses": [1, 2], "ties": [0, 0],
+                            "conf_wins": [8, 7], "conf_losses": [0, 1]}, index=["UGA", "TEX"])
+    played = pd.DataFrame({"home_team": ["UGA", "TEX"], "away_team": ["TEX", "FCS Team"],
+                           "margin": [17.0, -3.0]})
+    out = run.add_played_games(current, played)
+    assert out.loc["UGA", ["wins", "losses"]].tolist() == [12, 1]
+    assert out.loc["TEX", ["wins", "losses"]].tolist() == [10, 4]
+    assert out["conf_wins"].tolist() == [8, 7]         # conferences count the regular season
+
+
 def test_nothing_left_to_simulate_still_gives_a_rating_per_path(sched):
     """End of the regular season: B_end must keep one row per path (the CFB standings
     index it by path), and the game noise is still deflated for the postseason."""
