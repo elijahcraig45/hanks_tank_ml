@@ -328,6 +328,16 @@ def fetch_scheduled(season: int, week: int,
 
     df = pd.DataFrame(rows)
     if not df.empty:
+        # A playoff game whose teams are not set yet: ESPN lists the side as "TBD".
+        # Every consumer would treat it as a real game (the predict path published
+        # "Georgia 94% over TBD" for the 2026 quarterfinals); the next weekly run picks
+        # it up once both teams are known.
+        tbd = pd.Series(False, index=df.index)
+        for side in ("home", "away"):
+            tbd |= df[f"{side}_team"].astype(str).eq("TBD")
+            tbd |= df[f"{side}_team_name"].astype(str).str.contains("TBD", na=False)
+        df = df[~tbd].reset_index(drop=True)
+    if not df.empty:
         # See fetch_history: both feeds carry a cross-division game, which is what
         # identifies it.
         df = tag_cross_division(df)

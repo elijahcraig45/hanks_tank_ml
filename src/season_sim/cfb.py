@@ -30,6 +30,9 @@ for the Big Ten, SEC, ACC and Big 12 champions plus the highest-ranked Group of 
 round at the higher seed's campus; quarterfinals, semifinals and the final at neutral sites.
 Quarterfinal bowl assignments and rematch avoidance are not modelled (they do not change
 who advances).
+
+After selection day the proxy is not needed: CFP_FIELDS holds the committee's real seeds,
+and the bracket is played forward from the CFP games already final (see sim_cfb).
 """
 
 from __future__ import annotations
@@ -90,6 +93,23 @@ TIE_EPS = 1e-9
 LOSS_WEIGHT = -8.0
 CHAMP_BONUS = 4.0
 G6_PENALTY = -12.0
+
+# The committee's real field, seeds 1-12, as ESPN abbreviations. Once a season is listed
+# here and its conference title games are final, the sim seeds the bracket with these
+# teams instead of the committee proxy, and plays forward from the CFP games already in
+# the data. Add the field on selection day; without it the postseason guard in
+# store.run_mode stops the sim as soon as the first bowl is played.
+#   2024, 2025: checked against the played bracket in cfb_historical.games (every
+#     first-round pairing, every quarterfinal opponent of a bye team).
+#   2026: selection day 2026-12-06 (NBC Sports, Bleacher Report, NCAA.com); the five
+#     automatic bids match the title-game results in our data.
+CFP_FIELDS = {
+    2024: ("ORE", "UGA", "BOIS", "ASU", "TEX", "PSU", "ND", "OSU", "TENN", "IU", "SMU", "CLEM"),
+    2025: ("IU", "OSU", "UGA", "TTU", "ORE", "MISS", "TA&M", "OU", "ALA", "MIA", "TULN", "JMU"),
+    2026: ("UGA", "UTAH", "ND", "WAKE", "TEX", "TENN", "MIA", "BYU", "IU", "TTU", "IOWA", "BOIS"),
+}
+# Games per round of the twelve-team bracket: first round, quarterfinals, semifinals, final.
+CFP_ROUND_GAMES = (4, 4, 2, 1)
 
 
 def group6(conf_ids, season: int) -> np.ndarray:
@@ -369,6 +389,52 @@ def played_title_games(games: pd.DataFrame, season: int, cs: "CfbSeason",
     return out
 
 
+def unplayed_title_games(games: pd.DataFrame, season: int,
+                         as_of_week: int | None = None) -> int:
+    """Conference title games still to come (scheduled, or played after `as_of_week`)."""
+    g = normalise_games(games)
+    g = g[(g["season"] == season) & g["is_ccg"]]
+    later = g["week"] > as_of_week if as_of_week is not None else False
+    return int((g["margin"].isna() | later).sum())
+
+
+def real_field(cs: "CfbSeason", season: int) -> np.ndarray | None:
+    """The committee's seeds 1-12 as team indices, or None when CFP_FIELDS has no entry.
+
+    A listed team missing from the FBS data is an error, not a fallback to the proxy:
+    a wrong bracket would be published without anyone noticing."""
+    field = CFP_FIELDS.get(season)
+    if field is None:
+        return None
+    by_abbr = {a: t for t, a in cs.abbr.items() if t in cs.idx}
+    missing = [a for a in field if a not in by_abbr]
+    if missing or len(set(field)) != 12:
+        raise ValueError(f"CFP_FIELDS[{season}] must name 12 FBS teams; not found: {missing}")
+    return np.array([cs.idx[by_abbr[a]] for a in field])
+
+
+def played_cfp_games(games: pd.DataFrame, season: int, cs: "CfbSeason", field: np.ndarray,
+                     as_of_week: int | None = None) -> list[tuple[int, int, int]]:
+    """Played postseason games between two teams of the field: (home, away, winner) idx.
+    Two playoff teams cannot meet in any other bowl, and meet at most once in the bracket."""
+    g = normalise_games(games)
+    g = g[(g["season"] == season) & (g["is_postseason"] == 1) & g["margin"].notna()]
+    if as_of_week is not None:
+        g = g[g["week"] <= as_of_week]
+    members = {int(i) for i in field}
+    out = []
+    for r in g.sort_values("game_date").itertuples():
+        h, a = cs.idx.get(r.home_team), cs.idx.get(r.away_team)
+        if h in members and a in members:
+            out.append((h, a, h if r.margin > 0 else a))
+    return out
+
+
+def cfp_rounds_complete(n_played: int) -> int:
+    """Whole rounds of the twelve-team bracket that are final, from the games played."""
+    return int(np.searchsorted(np.cumsum(CFP_ROUND_GAMES), n_played, side="right"))
+
+
 def committee_score(rating: np.ndarray, losses: np.ndarray, champ: np.ndarray,
                     g6: np.ndarray | float = 0.0, loss_weight: float | None = None,
                     champ_bonus: float | None = None, g6_penalty: float | None = None
@@ -420,16 +486,28 @@ def select_field(score: np.ndarray, champ_of: dict[str, np.ndarray], conf_of_tea
     return seeds
 
 
-def play_cfp(seeds: np.ndarray, res: "eng.SimResult", col: np.ndarray, rng) -> dict:
-    """Simulate the bracket. Returns per-round (home, away, winner) arrays of team idx."""
+def play_cfp(seeds: np.ndarray, res: "eng.SimResult", col: np.ndarray, rng,
+             played: list[tuple[int, int, int]] = ()) -> dict:
+    """Simulate the bracket. Returns per-round (home, away, winner) arrays of team idx.
+
+    `played` holds CFP games already decided, (home, away, winner) idx: wherever that
+    pairing comes up it keeps its real winner. With the real seeds every played game
+    must come up in every path; one that does not means CFP_FIELDS is wrong."""
     S, n = seeds.shape
     rows = np.arange(S)
     noise = res.noise_sigma
+    hits = np.zeros(len(played), dtype=int)
 
     def play(h, a, neutral):
         mean = res.game_mean(col[h], col[a], np.full(h.shape, float(neutral)),
                              np.zeros(h.shape + (1,)))
-        return eng.draw_margin(mean, noise, rng) > 0
+        w = eng.draw_margin(mean, noise, rng) > 0
+        for k, (x, y, winner) in enumerate(played):
+            m = ((h == x) & (a == y)) | ((h == y) & (a == x))
+            if m.any():
+                w = np.where(m, h == winner, w)
+                hits[k] += int(m.sum())
+        return w
 
     out = {}
     if n == 4:
@@ -464,4 +542,7 @@ def play_cfp(seeds: np.ndarray, res: "eng.SimResult", col: np.ndarray, rng) -> d
     out["first_round"], out["quarterfinal"], out["semifinal"] = fr, qf, sf
     out["final"] = [(h, a, np.where(w, h, a))]
     _ = rows
+    if len(played) and (hits != S).any():
+        bad = [played[k][:2] for k in np.flatnonzero(hits != S)]
+        raise ValueError(f"played CFP games do not fit the seeded bracket: {bad}")
     return out

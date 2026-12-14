@@ -205,6 +205,78 @@ def test_four_team_format_before_2024():
     assert _field_case(2023, {"8": 5}) == [0, 1, 2, 3]
 
 
+# ------------------------------------------------------------------ the real CFP bracket
+class _CoinFlips:
+    """Just enough of a SimResult for play_cfp: every game a coin flip."""
+    noise_sigma = 1.0
+
+    def game_mean(self, h, a, neutral, covs):
+        return np.zeros(np.shape(h))
+
+
+def test_cfp_rounds_complete_counts_whole_rounds():
+    done = [cfbm.cfp_rounds_complete(n) for n in range(12)]
+    assert done == [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 4]
+
+
+def test_play_cfp_keeps_every_played_game():
+    S = 500
+    seeds = np.tile(np.arange(12), (S, 1))              # team i is seed i+1
+    col = np.arange(12)
+    # 9 beat 8 at 8's place, then 1 beat 9; 5 beat 12, then 5 beat 4.
+    played = [(7, 8, 8), (0, 8, 0), (4, 11, 4), (3, 4, 4)]
+    po = cfbm.play_cfp(seeds, _CoinFlips(), col, np.random.default_rng(0), played=played)
+    assert (po["first_round"][0][2] == 8).all() and (po["first_round"][3][2] == 4).all()
+    assert (po["quarterfinal"][0][2] == 0).all() and (po["quarterfinal"][3][2] == 4).all()
+    # The undecided games stay random.
+    assert 0.3 < (po["first_round"][1][2] == 6).mean() < 0.7
+    assert set(np.unique(po["semifinal"][0][0])) == {0}    # 1 is the only 1/8/9 winner left
+
+
+def test_play_cfp_rejects_a_played_game_the_bracket_cannot_produce():
+    seeds = np.tile(np.arange(12), (50, 1))
+    with pytest.raises(ValueError, match="do not fit"):
+        # Seeds 1 and 2 can only meet in the final, which needs the earlier rounds.
+        cfbm.play_cfp(seeds, _CoinFlips(), np.arange(12), np.random.default_rng(0),
+                      played=[(0, 1, 0)])
+
+
+def test_cfp_fields_are_twelve_distinct_teams():
+    for season, field in cfbm.CFP_FIELDS.items():
+        assert season >= 2024 and len(field) == 12 and len(set(field)) == 12
+
+
+def test_cfb_postseason_guard_lets_a_listed_season_through():
+    games = pd.DataFrame({"season": [2031, 2026], "result": [3.0, 3.0],
+                          "is_postseason": [1, 1]})
+    out = store.run_mode("cfb", games, 2031, "p", "cfb_season", {"n_sims": 10}, dry_run=True)
+    assert out["written"] == 0 and "CFP_FIELDS[2031]" in out["skipped"]
+
+    class Reached(Exception):
+        pass
+
+    with unittest.mock.patch.object(run, "sim_cfb", side_effect=Reached):
+        with pytest.raises(Reached):
+            store.run_mode("cfb", games, 2026, "p", "cfb_season", {"n_sims": 10}, dry_run=True)
+
+    # Listed, but the sim fell back to the proxy: nothing is written.
+    proxy = unittest.mock.Mock(runtime={"cfp_real_field": 0.0})
+    with unittest.mock.patch.object(run, "sim_cfb", return_value=proxy):
+        out = store.run_mode("cfb", games, 2026, "p", "cfb_season", {"n_sims": 10}, dry_run=False)
+    assert out["written"] == 0 and "real CFP field was not used" in out["skipped"]
+
+
+def test_nothing_left_to_simulate_still_gives_a_rating_per_path(sched):
+    """End of the regular season: B_end must keep one row per path (the CFB standings
+    index it by path), and the game noise is still deflated for the postseason."""
+    frame = nflm.build_frame(sched, 2025, as_of_week=18)
+    ops = eng.RidgeOps(frame, eng.mr.NFL_RIDGE)
+    assert not ops.sim[frame["season"].to_numpy() == 2025].any()
+    res = eng.simulate(ops, 2025, eng.VARIANTS["draw"], 300, np.random.default_rng(0))
+    assert res.B_end.shape == (300, ops.p) and res.B_play.shape == (300, ops.p)
+    assert res.noise_sigma < eng.mr.NFL_RIDGE.sigma
+
+
 # ------------------------------------------------------------------ tables + writes
 def _ddl_columns(table, path=DDL, dataset="nfl_season"):
     sql = open(path).read()

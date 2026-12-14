@@ -193,6 +193,35 @@ class CacheRefreshTests(unittest.TestCase):
         self.assertTrue(calls, "the in-progress season must be refetched")
 
 
+class ScheduledSlateTests(unittest.TestCase):
+    def test_playoff_games_without_both_teams_are_left_out(self):
+        """ESPN lists CFP games before their teams are known, with the side as "TBD".
+        The predict path turned them into "Georgia 94% over TBD" (2026 quarterfinals)."""
+        import espn_data
+
+        def team(abbr):
+            return {"abbreviation": abbr, "conferenceId": "8",
+                    "displayName": "TBD" if abbr == "TBD" else f"{abbr} University"}
+
+        def event(i, home, away):
+            return {"id": str(i), "date": "2026-12-19T17:00Z",
+                    "status": {"type": {"completed": False}},
+                    "competitions": [{"competitors": [
+                        {"homeAway": "home", "team": team(home)},
+                        {"homeAway": "away", "team": team(away)}],
+                        "neutralSite": False, "venue": {"fullName": "Stadium"}}]}
+
+        def fake_week(season, week, group, seasontype):
+            if seasontype != espn_data.POSTSEASON:
+                return []
+            return [event(1, "TEX", "BOIS"), event(2, "UGA", "TBD"), event(3, "TBD", "TBD")]
+
+        with unittest.mock.patch.object(espn_data, "_fetch_week", side_effect=fake_week):
+            slate = espn_data.fetch_scheduled(2026, espn_data.MAX_REGULAR_WEEK + 1,
+                                              divisions=("fbs",))
+        self.assertEqual(slate["game_id"].tolist(), ["1"])
+
+
 class CrossDivisionFlagTests(unittest.TestCase):
     def test_cached_cross_flags_survive_a_retag(self):
         """Appending fresh games re-ran the both-feeds test over cached rows that had

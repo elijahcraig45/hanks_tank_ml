@@ -196,8 +196,16 @@ def _nfl_as_of(frame: pd.DataFrame, season: int) -> int:
 # ---------------------------------------------------------------------------- CFB
 def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
             n_sims: int = DEFAULT_SIMS, variant: str = DEFAULT_VARIANT, seed: int = 0,
-            cfg=None, loss_weight: float | None = None, champ_bonus: float | None = None
-            ) -> Outcome:
+            cfg=None, loss_weight: float | None = None, champ_bonus: float | None = None,
+            use_real_field: bool = True) -> Outcome:
+    """Rest of the FBS season, title games and the CFP.
+
+    After the title games, a season listed in cfb.CFP_FIELDS uses the committee's real
+    seeds (use_real_field=False keeps the proxy, to compare the two) and plays the
+    bracket forward from the CFP games already final. Such a run, when as_of_week is
+    not given, is filed under as_of_week = last regular week + 1 + whole CFP rounds
+    played, so every round keeps its own slice: 2026 writes 16 for the bracket as
+    selected, 17 after the first round, and so on to 20 with the champion known."""
     import time
 
     t0 = time.time()
@@ -246,8 +254,16 @@ def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
     score = cfbm.committee_score(end_rating, losses_all, champ.astype(float), g6,
                                  loss_weight, champ_bonus)
     final_rank = (-score).argsort(1).argsort(1) + 1
-    seeds = cfbm.select_field(score, champ_of, conf_arr, season)
-    po = cfbm.play_cfp(seeds, res, col, rng)
+    cfp_field = None
+    if use_real_field and played_ccg and not cfbm.unplayed_title_games(games, season, as_of_week):
+        cfp_field = cfbm.real_field(cs, season)
+    cfp_played = []
+    if cfp_field is not None:
+        seeds = np.tile(cfp_field, (S, 1))
+        cfp_played = cfbm.played_cfp_games(games, season, cs, cfp_field, as_of_week)
+    else:
+        seeds = cfbm.select_field(score, champ_of, conf_arr, season)
+    po = cfbm.play_cfp(seeds, res, col, rng, played=cfp_played)
     t3 = time.time()
 
     def mark(idx):
@@ -300,6 +316,8 @@ def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
             for i in members:
                 div_of[cs.fbs[i]] = d
     as_of = as_of_week if as_of_week is not None else _nfl_as_of(frame, season)
+    if cfp_field is not None and as_of_week is None:
+        as_of += 1 + cfbm.cfp_rounds_complete(len(cfp_played))
     # Remaining games that touch an FBS team (unplayed FCS-vs-FCS games are not in the
     # frame). FCS opponents keep their ESPN abbreviation and name.
     rem_pos = np.flatnonzero(~known & ((cs.hi >= 0) | (cs.ai >= 0)))
@@ -317,7 +335,9 @@ def sim_cfb(games: pd.DataFrame, season: int, as_of_week: int | None = None,
         wins=wins, n_games=cs.games, seeds=seeds, rounds=rounds, final_rank=final_rank,
         flags=flags,
         runtime={"sim_s": t1 - t0, "standings_s": t2 - t1, "postseason_s": t3 - t2,
-                 "total_s": t3 - t0, "noise_sigma": res.noise_sigma},
+                 "total_s": t3 - t0, "noise_sigma": res.noise_sigma,
+                 "cfp_real_field": float(cfp_field is not None),
+                 "cfp_games_played": float(len(cfp_played))},
         games=rg.iloc[order].reset_index(drop=True), game_margins=M[:, rem_pos[order]],
         tie_half=False,
     )
